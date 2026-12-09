@@ -12,8 +12,8 @@
 
 use super::super::Bus;
 use crate::error::{
-    BufferTooSmallError, InvalidPacketId, InvalidParameterCount, ReadError, TooManyRegistersError, TransferError,
-    WriteError,
+    BufferTooSmallError, BulkChainBroken, InvalidPacketId, InvalidParameterCount, ReadError, TooManyRegistersError,
+    TransferError, WriteError,
 };
 use crate::protocol::{REGISTER_BYTES, Response};
 use crate::{BROADCAST_ID, BulkWriteData, Instruction, StatusRegister};
@@ -47,16 +47,17 @@ where
     ///   (4 little-endian bytes per register).
     /// - `read_registers`: the [`StatusRegister`]s to read from every motor (may be empty).
     /// - `write_registers`: the [`StatusRegister`]s to write to every motor (may be empty).
-    /// - `on_response`: called once per expected motor reply, in the order the motors responded.
+    /// - `on_response`: called once per motor in `devices`, in that order.
     ///   Each call receives a [`Result`]: on success the [`Response::data`] is the concatenated read
     ///   bytes (`read_registers.len() * 4` bytes). Decode each register by its position with
     ///   [`Response::f32`] / [`Response::u32`] (e.g. `response.f32(0)`), or split the bytes into
     ///   4-byte chunks and decode manually with [`f32::from_le_bytes`] / [`u32::from_le_bytes`]
     ///   according to the register type. A reply that
     ///   fails to read (e.g. a motor times out), whose id doesn't match the expected motor, or whose
-    ///   data length is wrong is delivered as an [`Err`] in that slot; the remaining replies are still
-    ///   drained, so one bad reply does not abort the rest. When `read_registers` is empty no reply is
-    ///   sent and `on_response` is never called.
+    ///   data length is wrong is delivered as an [`Err`] in that slot. After a slot that timed out,
+    ///   every later slot gets [`ReadError::ChainBroken`] without being waited for; any other
+    ///   error, including a reply that arrived but failed validation, does not stop the read. When
+    ///   `read_registers` is empty no reply is sent and `on_response` is never called.
     pub async fn bulk_read_write<Iter, Data, T, F>(
         &mut self,
         devices: Iter,
@@ -122,13 +123,26 @@ where
         let expected_data_len = read_count * REGISTER_BYTES;
         let expected_parameters = (expected_data_len + REPLY_FRAMING_BYTES) as u8;
 
+        // A timed-out slot silences every motor listed after it, so stop waiting.
+        // A frame that arrived but failed validation does not: some later motor may follow it.
+        let mut silent: Option<u8> = None;
         for i in 0..motor_count {
             let expected_id = self.write_buffer.as_ref()[first_id_index + i * write_stride];
+            if let Some(after) = silent {
+                on_response(Err(ReadError::ChainBroken(BulkChainBroken {
+                    motor_id: expected_id,
+                    after,
+                })));
+                continue;
+            }
             let response = self.read_response(expected_parameters).await.and_then(|response| {
                 InvalidPacketId::check(response.motor_id, expected_id)?;
                 InvalidParameterCount::check(response.data.len(), expected_data_len)?;
                 Ok(response)
             });
+            if matches!(&response, Err(ReadError::Io(e)) if SerialPort::is_timeout_error(e)) {
+                silent = Some(expected_id);
+            }
             on_response(response);
         }
         Ok(())
@@ -175,9 +189,10 @@ where
     /// Bulk read status registers, returning one reply per motor as owned [`Vec`]s.
     ///
     /// Convenience wrapper around [`Bus::bulk_read`] available with the `"alloc"` feature. The
-    /// returned `Vec` holds one entry per motor, in the order the motors responded: an [`Ok`] reply
-    /// whose [`Response::data`] holds `read_registers.len() * 4` bytes (decode in 4-byte chunks), or
-    /// an [`Err`] for a reply that failed to read (e.g. a motor timed out).
+    /// returned `Vec` holds one entry per motor, in `motor_ids` order: an [`Ok`] reply whose
+    /// [`Response::data`] holds `read_registers.len() * 4` bytes (decode in 4-byte chunks), or an
+    /// [`Err`] for a reply that failed to read. [`ReadError::ChainBroken`] marks a motor that was
+    /// not waited for because an earlier one timed out, not a failure of its own.
     #[cfg(feature = "alloc")]
     pub async fn bulk_read_alloc(
         &mut self,
@@ -202,8 +217,8 @@ where
     /// Bulk read and write status registers, returning one read reply per motor as owned [`Vec`]s.
     ///
     /// Convenience wrapper around [`Bus::bulk_read_write`] available with the `"alloc"` feature. The
-    /// returned `Vec` holds one entry per motor, in the order the motors responded: an [`Ok`] reply,
-    /// or an [`Err`] for a reply that failed to read (see [`Bus::bulk_read_alloc`]).
+    /// returned `Vec` holds one entry per motor, in `devices` order: an [`Ok`] reply, or an
+    /// [`Err`] for a reply that failed to read (see [`Bus::bulk_read_alloc`]).
     #[cfg(feature = "alloc")]
     pub async fn bulk_read_write_alloc<Iter, Data, T>(
         &mut self,

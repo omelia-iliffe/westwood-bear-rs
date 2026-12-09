@@ -102,6 +102,7 @@ impl TooManyParametersError {
 /// An error that can occur during a read transfer.
 #[derive(Debug, Display, Error, From)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
 pub enum ReadError<E> {
     /// Failed to read from the serial port.
     #[from(skip)]
@@ -116,6 +117,29 @@ pub enum ReadError<E> {
         InvalidFrameLength
     )]
     InvalidMessage(InvalidMessage),
+
+    /// A bulk read reply not waited for. See [`BulkChainBroken`].
+    ChainBroken(BulkChainBroken),
+}
+
+/// A bulk read reply that was not waited for, because an earlier motor's timed out.
+///
+/// Each motor in a bulk read replies only after it sees the reply of the motor listed before it
+/// ([`BulkComm::predecessor`](crate::BulkComm::predecessor)), so once one is missing, none listed
+/// after it will reply either.
+#[derive(Debug, Clone, Eq, PartialEq, Display, Error)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[display(
+    "motor {:#04X} not read: motor {:#04X}, listed before it in the bulk read, timed out",
+    self.motor_id,
+    self.after
+)]
+pub struct BulkChainBroken {
+    /// The motor this slot belongs to.
+    pub motor_id: u8,
+
+    /// The motor whose reply timed out.
+    pub after: u8,
 }
 
 /// The received message is not valid.

@@ -13,6 +13,8 @@ struct MockPort {
     written: Vec<u8>,
     to_read: Vec<u8>,
     read_pos: usize,
+    /// Reads that found nothing left: each is a full reply timeout on a real bus.
+    exhausted_reads: usize,
     baud: u32,
 }
 
@@ -22,6 +24,7 @@ impl MockPort {
             written: Vec::new(),
             to_read,
             read_pos: 0,
+            exhausted_reads: 0,
             baud: 8_000_000,
         }
     }
@@ -46,6 +49,7 @@ impl SerialPort for MockPort {
 
     fn read(&mut self, buffer: &mut [u8], _deadline: &Self::Instant) -> Result<usize, Self::Error> {
         if self.read_pos >= self.to_read.len() {
+            self.exhausted_reads += 1;
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no more data"));
         }
         let n = (self.to_read.len() - self.read_pos).min(buffer.len());
@@ -167,6 +171,62 @@ fn bulk_read_reports_wrong_length_as_error() {
     // Slot 0: 2 data bytes arrived when a 4-byte register was expected.
     assert_eq!(got[0], Err(2));
     assert_eq!(got[1], Ok((2, m2_data.to_vec())));
+}
+
+#[test]
+fn bulk_read_write_stops_waiting_after_a_silent_motor() {
+    // Only motor 1 replies. Motor 2's slot times out; 3 and 4 follow motor 2, so they are not waited for.
+    let devices = [1u8, 2, 3, 4].map(|motor_id| BulkWriteData::from_f32(motor_id, 0.5));
+    let mut bus = open(status_packet(1, 0x80, &[0u8, 0, 0x80, 0x3F]));
+
+    let mut got: Vec<Result<u8, String>> = Vec::new();
+    bus.bulk_read_write(
+        devices,
+        &[StatusRegister::PresentPos],
+        &[StatusRegister::GoalPos],
+        |r| {
+            got.push(match r {
+                Ok(r) => Ok(r.motor_id),
+                Err(ReadError::Io(e)) => Err(format!("io {:?}", e.kind())),
+                Err(ReadError::ChainBroken(e)) => Err(format!("{} after {}", e.motor_id, e.after)),
+                Err(e) => panic!("unexpected error: {e}"),
+            })
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        got,
+        [
+            Ok(1),
+            Err("io TimedOut".into()),
+            Err("3 after 2".into()),
+            Err("4 after 2".into())
+        ]
+    );
+    assert_eq!(bus.serial_port().exhausted_reads, 1, "one timeout, not one per motor");
+}
+
+#[test]
+fn bulk_read_keeps_reading_after_a_corrupt_reply() {
+    // A frame was on the wire, so motor 2 may have followed it.
+    let m2_data = [0u8, 0, 0x40, 0x40];
+    let mut responses = status_packet(1, 0x80, &[0u8, 0, 0x80, 0x3F]);
+    *responses.last_mut().unwrap() ^= 0xFF;
+    responses.extend_from_slice(&status_packet(2, 0x80, &m2_data));
+    let mut bus = open(responses);
+
+    let mut got: Vec<Result<(u8, Vec<u8>), String>> = Vec::new();
+    bus.bulk_read(&[1, 2], &[StatusRegister::PresentPos], |r| {
+        got.push(match r {
+            Ok(r) => Ok((r.motor_id, r.data.to_vec())),
+            Err(ReadError::InvalidMessage(InvalidMessage::InvalidChecksum(_))) => Err("checksum".into()),
+            Err(e) => panic!("unexpected error: {e}"),
+        });
+    })
+    .unwrap();
+
+    assert_eq!(got, [Err("checksum".into()), Ok((2, m2_data.to_vec()))]);
 }
 
 #[test]
