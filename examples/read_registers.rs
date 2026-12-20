@@ -8,9 +8,18 @@ use ww_bear::{Bus, ConfigRegister, ErrorFlags, StatusRegister};
 struct Args {
     /// Serial port (e.g. /dev/ttyUSB0)
     port: String,
-    /// Motor ID
-    #[arg(short, long)]
-    id: u8,
+    /// Motor ID, for the full register dump
+    #[arg(short, long, required_unless_present = "ids")]
+    id: Option<u8>,
+    /// Motor IDs, comma separated, for `--brief`
+    #[arg(long, value_delimiter = ',', conflicts_with = "id")]
+    ids: Vec<u8>,
+    /// One CSV line per motor: position, error flags, voltage, temperatures, torque
+    #[arg(long)]
+    brief: bool,
+    /// With `--brief`, print the CSV header line first
+    #[arg(long)]
+    header: bool,
     /// Baud rate
     #[arg(short, long, default_value_t = 8_000_000)]
     baud: u32,
@@ -90,12 +99,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // variable latency, so give replies more headroom to avoid spurious timeouts.
     bus.set_response_timeout_padding(Duration::from_millis(10));
 
+    if args.brief {
+        let ids: Vec<u8> = if args.ids.is_empty() {
+            args.id.into_iter().collect()
+        } else {
+            args.ids.clone()
+        };
+        if args.header {
+            println!("id,ok,pos,flags_bits,flags,voltage,winding_c,powerstage_c,ic_c,torque,error");
+        }
+        // Reads one status register as f32, returning the value and the reply's flags.
+        macro_rules! status_f32 {
+            ($id:expr, $reg:expr) => {
+                bus.read_status($id, $reg)
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| {
+                        <[u8; 4]>::try_from(r.data)
+                            .map(|b| (f32::from_le_bytes(b), r.warning))
+                            .map_err(|_| format!("short reply {:02x?}", r.data))
+                    })
+            };
+        }
+        for id in ids {
+            let result = (|| -> Result<String, String> {
+                let mut flags = bus.ping(id).map_err(|e| format!("ping: {e}"))?.warning;
+                let (pos, f) = status_f32!(id, StatusRegister::PresentPos)?;
+                flags |= f;
+                let (volt, f) = status_f32!(id, StatusRegister::InputVoltage)?;
+                flags |= f;
+                let (wind, f) = status_f32!(id, StatusRegister::WindingTemp)?;
+                flags |= f;
+                let (stage, f) = status_f32!(id, StatusRegister::PowerstageTemp)?;
+                flags |= f;
+                let (ic, f) = status_f32!(id, StatusRegister::IcTemp)?;
+                flags |= f;
+                let torque = bus
+                    .read_status(id, StatusRegister::TorqueEnable)
+                    .map_err(|e| e.to_string())
+                    .map(|r| {
+                        flags |= r.warning;
+                        format_value(r.data, true)
+                    })?;
+                Ok(format!(
+                    "{id},1,{pos:.6},{},{},{volt:.3},{wind:.1},{stage:.1},{ic:.1},{torque},",
+                    flags.bits(),
+                    flag_names(flags).replace(", ", "|")
+                ))
+            })();
+            match result {
+                Ok(line) => println!("{line}"),
+                Err(e) => println!("{id},0,,,,,,,,,{}", e.replace(',', ";")),
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(id) = args.id else {
+        return Err("--id is needed without --brief".into());
+    };
+
     // Every reply carries the motor's error byte; collect it from all of them, since a flag
     // can come and go between reads.
-    let ping_flags = bus.ping(args.id)?.warning;
+    let ping_flags = bus.ping(id)?.warning;
     let mut seen = ping_flags;
 
-    println!("Config table, motor {}:", args.id);
+    println!("Config table, motor {}:", id);
     for register in ConfigRegister::iter() {
         let is_u32 = matches!(
             register,
@@ -105,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 | ConfigRegister::WatchdogTimeout
                 | ConfigRegister::ReturnTimeDelay
         );
-        match bus.read_config(args.id, register) {
+        match bus.read_config(id, register) {
             Ok(r) => {
                 seen |= r.warning;
                 print_line(
@@ -123,10 +191,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    println!("Status table, motor {}:", args.id);
+    println!("Status table, motor {}:", id);
     for register in StatusRegister::iter() {
         let is_u32 = register == StatusRegister::TorqueEnable;
-        match bus.read_status(args.id, register) {
+        match bus.read_status(id, register) {
             Ok(r) => {
                 seen |= r.warning;
                 print_line(
@@ -144,7 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    println!("Error flags, motor {}:", args.id);
+    println!("Error flags, motor {}:", id);
     println!(
         "  on ping          {:#010b} {}",
         ping_flags.bits(),
